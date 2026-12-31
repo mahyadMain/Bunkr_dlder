@@ -1,0 +1,43 @@
+name: Fetch Bunkr File
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Bunkr URL (use bunkr.cr/f/... or bunkr.cr/a/...)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install gallery-dl
+        run: python3 -m pip install -U gallery-dl
+
+      - name: Download file from Bunkr
+        env:
+          TARGET_URL: ${{ inputs.url }}
+        run: |
+          mkdir -p downloads
+          gallery-dl -d downloads --no-mtime "$TARGET_URL"
+          ls -lhR downloads
+
+      - name: Upload to temporary GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="dl-$(date +%Y%m%d-%H%M%S)"
+          mapfile -t FILES < <(find downloads -type f)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No files were downloaded."
+            exit 1
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Temp $TAG" \
+            --notes "Temporary download" \
+            "${FILES[@]}"

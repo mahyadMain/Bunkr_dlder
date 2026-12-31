@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       url:
-        description: "Bunkr URL (use bunkr.cr/f/... or bunkr.cr/a/...)"
+        description: "Bunkr URL (bunkr.cr/f/..., bunkr.cr/a/..., or dl.bunkr.cr/file/...)"
         required: true
         type: string
 
@@ -15,15 +15,50 @@ jobs:
   fetch:
     runs-on: ubuntu-latest
     steps:
-      - name: Install gallery-dl
-        run: python3 -m pip install -U gallery-dl
-
       - name: Download file from Bunkr
         env:
           TARGET_URL: ${{ inputs.url }}
         run: |
           mkdir -p downloads
-          gallery-dl -d downloads --no-mtime "$TARGET_URL"
+          CLEAN_URL="${TARGET_URL%%#*}"
+
+          if [[ "$CLEAN_URL" =~ ^https?://(dl|get)\.bunkr[^/]*/file/[0-9]+ ]]; then
+            echo "Direct download page detected; using Playwright..."
+            python3 -m pip install -q playwright
+            python3 -m playwright install chromium
+
+            python3 - "$CLEAN_URL" <<'PY'
+          import os, sys
+          from playwright.sync_api import sync_playwright
+
+          url = sys.argv[1]
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              context = browser.new_context(accept_downloads=True)
+              page = context.new_page()
+              page.goto(url, wait_until="networkidle", timeout=60000)
+
+              btn = page.locator("a:has-text('Download'), button:has-text('Download')").first
+              btn.wait_for(state="visible", timeout=30000)
+              btn.evaluate("el => el.removeAttribute('target')")
+
+              with page.expect_download(timeout=60000) as dl_info:
+                  btn.click()
+
+              dl = dl_info.value
+              name = dl.suggested_filename or "bunkr_file.bin"
+              dest = os.path.join("downloads", name)
+              print(f"Downloading {name}...")
+              dl.save_as(dest)
+              if dl.failure():
+                  raise RuntimeError(f"Download failed: {dl.failure()}")
+              browser.close()
+          PY
+          else
+            python3 -m pip install -U https://codeberg.org/mikf/gallery-dl/archive/master.tar.gz
+            python3 -m gallery_dl -d downloads --no-mtime "$CLEAN_URL"
+          fi
+
           ls -lhR downloads
 
       - name: Upload to temporary GitHub Release

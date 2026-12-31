@@ -1,0 +1,101 @@
+name: Fetch Bunkr File
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Bunkr URL (bunkr.cr/f/..., bunkr.cr/a/..., or dl.bunkr.cr/file/...)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download file from Bunkr
+        env:
+          TARGET_URL: ${{ inputs.url }}
+        run: |
+          mkdir -p downloads
+          CLEAN_URL="${TARGET_URL%%#*}"
+
+          if [[ "$CLEAN_URL" =~ ^https?://(dl|get)\.bunkr[^/]*/file/[0-9]+ ]]; then
+            echo "Direct download page detected; using Playwright..."
+            python3 -m pip install -q playwright
+            python3 -m playwright install chromium
+
+            python3 - "$CLEAN_URL" <<'PY'
+          import os, sys
+          from playwright.sync_api import sync_playwright
+
+          url = sys.argv[1]
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              context = browser.new_context(accept_downloads=True)
+              page = context.new_page()
+              page.goto(url, wait_until="networkidle", timeout=60000)
+
+              btn = page.locator("a:has-text('Download'), button:has-text('Download')").first
+              btn.wait_for(state="visible", timeout=30000)
+              btn.evaluate("el => el.removeAttribute('target')")
+
+              with page.expect_download(timeout=60000) as dl_info:
+                  btn.click()
+
+              dl = dl_info.value
+              name = dl.suggested_filename or "bunkr_file.bin"
+              dest = os.path.join("downloads", name)
+              print(f"Downloading {name}...")
+              dl.save_as(dest)
+              if dl.failure():
+                  raise RuntimeError(f"Download failed: {dl.failure()}")
+              browser.close()
+          PY
+          else
+            python3 -m pip install -U https://codeberg.org/mikf/gallery-dl/archive/master.tar.gz
+            python3 -m gallery_dl -d downloads --no-mtime "$CLEAN_URL"
+          fi
+
+          ls -lhR downloads
+
+      - name: Convert media to MP4
+        run: |
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          shopt -s nocasematch
+
+          while IFS= read -r -d '' file; do
+            if [[ "$file" =~ \.(m4a|m4v|mov|mkv|webm|avi|flv|wmv|ts|mp4)$ ]]; then
+              out="${file%.*}.mp4"
+              tmp="${file%.*}.tmp.mp4"
+              echo "Remuxing $file -> $out"
+
+              if ! ffmpeg -nostdin -y -i "$file" -c copy -movflags +faststart "$tmp" 2>/dev/null; then
+                echo "Stream copy incompatible; re-encoding to H.264/AAC..."
+                ffmpeg -nostdin -y -i "$file" -c:v libx264 -preset veryfast -crf 23 -c:a aac -movflags +faststart "$tmp"
+              fi
+
+              rm -f "$file"
+              mv "$tmp" "$out"
+            fi
+          done < <(find downloads -type f -print0)
+
+          ls -lhR downloads
+
+      - name: Upload to temporary GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="dl-$(date +%Y%m%d-%H%M%S)"
+          mapfile -t FILES < <(find downloads -type f)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No files were downloaded."
+            exit 1
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Temp $TAG" \
+            --notes "Temporary download" \
+            "${FILES[@]}"
